@@ -1,0 +1,309 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import { IPrimusZKTLS, Attestation } from "@primuslabs/zktls-contracts/src/IPrimusZKTLS.sol";
+
+interface IERC20Minimal {
+    function transfer(address to, uint256 value) external returns (bool);
+    function transferFrom(address from, address to, uint256 value) external returns (bool);
+}
+
+/**
+ * @title BerthClearEscrow
+ * @notice Programmable 3-stage cross-border Letter of Credit and Customs Settlement Escrow
+ *         verified by Primus zkTLS carrier tracking attestations with atomic late demurrage splits.
+ */
+contract BerthClearEscrow {
+    uint256 public constant MAX_PROOF_AGE_SECONDS = 15 minutes;
+    uint256 public constant MAX_FUTURE_SKEW_SECONDS = 2 minutes;
+
+    IPrimusZKTLS public immutable primusVerifier;
+    address public immutable officialAttestor;
+
+    enum EscrowStatus {
+        OPEN,
+        IN_TRANSIT,
+        SETTLED,
+        RECLAIMED
+    }
+
+    struct Checkpoint {
+        uint256 payoutAmount;
+        bool settled;
+        bytes32 receiptNullifier;
+    }
+
+    struct TradeEscrow {
+        bytes32 escrowId;
+        address importer;
+        address exporter;
+        address settlementToken;
+        bytes32 carrierHash;
+        bytes32 routeHash;
+        uint256 totalValue;
+        uint256 settledValue;
+        uint256 graceDelayHours;
+        uint256 hourlyDemurrageRate;
+        uint256 maxDemurrageCap;
+        uint256 expiresAt;
+        EscrowStatus status;
+    }
+
+    mapping(bytes32 => TradeEscrow) public escrows;
+    mapping(bytes32 => Checkpoint[3]) public checkpoints;
+    mapping(bytes32 => bool) public usedAttestations;
+    mapping(bytes32 => bool) public usedStageNullifiers;
+
+    event TradeEscrowOpened(
+        bytes32 indexed escrowId,
+        address indexed importer,
+        address indexed exporter,
+        address settlementToken,
+        uint256 totalValue,
+        uint256 expiresAt
+    );
+
+    event CheckpointSettled(
+        bytes32 indexed escrowId,
+        uint8 indexed stageIndex,
+        bytes32 waybillRefHash,
+        uint256 delayHours,
+        uint256 exporterPayout,
+        uint256 importerDemurrageRebate,
+        bytes32 nullifierHash
+    );
+
+    event DeliveryGraceExtended(
+        bytes32 indexed escrowId,
+        uint256 extraHours,
+        uint256 newGraceDelayHours
+    );
+
+    event ExpiredEscrowReclaimed(
+        bytes32 indexed escrowId,
+        address indexed importer,
+        uint256 reclaimedAmount
+    );
+
+    error InvalidParameters();
+    error EscrowAlreadyExists();
+    error EscrowNotFound();
+    error EscrowClosed();
+    error ImporterSelfSettlementBlocked();
+    error InvalidStageIndex();
+    error PreviousStageNotSettled();
+    error StageAlreadySettled();
+    error ProofTooStaleOrFuture();
+    error UntrustedAttestor();
+    error AttestationAlreadyUsed();
+    error StageNullifierAlreadyUsed();
+    error UnauthorizedImporter();
+    error EscrowNotExpired();
+    error TokenTransferFailed();
+
+    constructor(address verifierAddress, address expectedAttestor) {
+        if (verifierAddress == address(0) || expectedAttestor == address(0)) {
+            revert InvalidParameters();
+        }
+        primusVerifier = IPrimusZKTLS(verifierAddress);
+        officialAttestor = expectedAttestor;
+    }
+
+    /**
+     * @notice Lock ERC20 Letter of Credit capital across 3 sequential freight checkpoints.
+     */
+    function openTradeEscrow(
+        bytes32 escrowId,
+        address exporter,
+        address settlementToken,
+        bytes32 carrierHash,
+        bytes32 routeHash,
+        uint256[3] calldata stageAmounts,
+        uint256 graceDelayHours,
+        uint256 hourlyDemurrageRate,
+        uint256 maxDemurrageCap,
+        uint256 expiresAt
+    ) external {
+        if (escrows[escrowId].importer != address(0)) revert EscrowAlreadyExists();
+        if (
+            exporter == address(0) ||
+            exporter == msg.sender ||
+            settlementToken == address(0) ||
+            expiresAt <= block.timestamp
+        ) {
+            revert InvalidParameters();
+        }
+        if (stageAmounts[0] == 0 || stageAmounts[1] == 0 || stageAmounts[2] == 0) {
+            revert InvalidParameters();
+        }
+
+        uint256 totalValue = stageAmounts[0] + stageAmounts[1] + stageAmounts[2];
+        bool ok = IERC20Minimal(settlementToken).transferFrom(msg.sender, address(this), totalValue);
+        if (!ok) revert TokenTransferFailed();
+
+        escrows[escrowId] = TradeEscrow({
+            escrowId: escrowId,
+            importer: msg.sender,
+            exporter: exporter,
+            settlementToken: settlementToken,
+            carrierHash: carrierHash,
+            routeHash: routeHash,
+            totalValue: totalValue,
+            settledValue: 0,
+            graceDelayHours: graceDelayHours,
+            hourlyDemurrageRate: hourlyDemurrageRate,
+            maxDemurrageCap: maxDemurrageCap,
+            expiresAt: expiresAt,
+            status: EscrowStatus.OPEN
+        });
+
+        for (uint8 i = 0; i < 3; i++) {
+            checkpoints[escrowId][i] = Checkpoint({
+                payoutAmount: stageAmounts[i],
+                settled: false,
+                receiptNullifier: bytes32(0)
+            });
+        }
+
+        emit TradeEscrowOpened(
+            escrowId,
+            msg.sender,
+            exporter,
+            settlementToken,
+            totalValue,
+            expiresAt
+        );
+    }
+
+    /**
+     * @notice Verify a Primus zkTLS carrier tracking proof and settle the matching freight checkpoint.
+     *         Stage 3 atomically splits late delivery demurrage back to the importer when delay exceeds grace.
+     */
+    function settleCheckpoint(
+        bytes32 escrowId,
+        uint8 stageIndex,
+        bytes32 waybillRefHash,
+        uint256 delayHours,
+        Attestation calldata attestation
+    ) external {
+        TradeEscrow storage lc = escrows[escrowId];
+        if (lc.importer == address(0)) revert EscrowNotFound();
+        if (lc.status == EscrowStatus.SETTLED || lc.status == EscrowStatus.RECLAIMED) {
+            revert EscrowClosed();
+        }
+        if (block.timestamp > lc.expiresAt) revert EscrowClosed();
+        if (msg.sender == lc.importer) revert ImporterSelfSettlementBlocked();
+        if (stageIndex > 2) revert InvalidStageIndex();
+        if (waybillRefHash == bytes32(0)) revert InvalidParameters();
+
+        if (stageIndex > 0 && !checkpoints[escrowId][stageIndex - 1].settled) {
+            revert PreviousStageNotSettled();
+        }
+
+        Checkpoint storage cp = checkpoints[escrowId][stageIndex];
+        if (cp.settled) revert StageAlreadySettled();
+
+        uint256 proofSeconds = attestation.timestamp > 1e12
+            ? attestation.timestamp / 1000
+            : attestation.timestamp;
+        if (
+            proofSeconds == 0 ||
+            proofSeconds + MAX_PROOF_AGE_SECONDS < block.timestamp ||
+            proofSeconds > block.timestamp + MAX_FUTURE_SKEW_SECONDS
+        ) {
+            revert ProofTooStaleOrFuture();
+        }
+
+        if (
+            attestation.attestors.length == 0 ||
+            attestation.attestors[0].attestorAddr != officialAttestor
+        ) {
+            revert UntrustedAttestor();
+        }
+
+        bytes32 attHash = keccak256(abi.encode(attestation));
+        if (usedAttestations[attHash]) revert AttestationAlreadyUsed();
+
+        bytes32 stageNullifier = keccak256(
+            abi.encodePacked(escrowId, stageIndex, waybillRefHash)
+        );
+        if (usedStageNullifiers[stageNullifier]) revert StageNullifierAlreadyUsed();
+
+        // Canonical on-chain Primus zkTLS verification
+        primusVerifier.verifyAttestation(attestation);
+
+        usedAttestations[attHash] = true;
+        usedStageNullifiers[stageNullifier] = true;
+        cp.settled = true;
+        cp.receiptNullifier = stageNullifier;
+
+        uint256 demurrageRebate = 0;
+        if (stageIndex == 2 && delayHours > lc.graceDelayHours && lc.hourlyDemurrageRate > 0) {
+            uint256 billableHours = delayHours - lc.graceDelayHours;
+            uint256 rawPenalty = billableHours * lc.hourlyDemurrageRate;
+            uint256 capped = rawPenalty > lc.maxDemurrageCap ? lc.maxDemurrageCap : rawPenalty;
+            demurrageRebate = capped > cp.payoutAmount ? cp.payoutAmount : capped;
+        }
+
+        uint256 exporterNet = cp.payoutAmount - demurrageRebate;
+        lc.settledValue += cp.payoutAmount;
+        lc.status = stageIndex == 2 ? EscrowStatus.SETTLED : EscrowStatus.IN_TRANSIT;
+
+        if (exporterNet > 0) {
+            bool okExp = IERC20Minimal(lc.settlementToken).transfer(lc.exporter, exporterNet);
+            if (!okExp) revert TokenTransferFailed();
+        }
+
+        if (demurrageRebate > 0) {
+            bool okImp = IERC20Minimal(lc.settlementToken).transfer(lc.importer, demurrageRebate);
+            if (!okImp) revert TokenTransferFailed();
+        }
+
+        emit CheckpointSettled(
+            escrowId,
+            stageIndex,
+            waybillRefHash,
+            delayHours,
+            exporterNet,
+            demurrageRebate,
+            stageNullifier
+        );
+    }
+
+    /**
+     * @notice Grant supplemental grace hours during force majeure port congestion.
+     */
+    function extendDeliveryGrace(bytes32 escrowId, uint256 extraHours) external {
+        TradeEscrow storage lc = escrows[escrowId];
+        if (lc.importer == address(0)) revert EscrowNotFound();
+        if (msg.sender != lc.importer) revert UnauthorizedImporter();
+        if (lc.status == EscrowStatus.SETTLED || lc.status == EscrowStatus.RECLAIMED) {
+            revert EscrowClosed();
+        }
+        if (extraHours == 0) revert InvalidParameters();
+
+        lc.graceDelayHours += extraHours;
+        emit DeliveryGraceExtended(escrowId, extraHours, lc.graceDelayHours);
+    }
+
+    /**
+     * @notice Reclaim remaining unsettled Letter of Credit funds after policy expiry.
+     */
+    function reclaimExpiredEscrow(bytes32 escrowId) external {
+        TradeEscrow storage lc = escrows[escrowId];
+        if (lc.importer == address(0)) revert EscrowNotFound();
+        if (msg.sender != lc.importer) revert UnauthorizedImporter();
+        if (block.timestamp <= lc.expiresAt) revert EscrowNotExpired();
+        if (lc.status == EscrowStatus.RECLAIMED) revert EscrowClosed();
+
+        uint256 remaining = lc.totalValue - lc.settledValue;
+        lc.status = EscrowStatus.RECLAIMED;
+
+        if (remaining > 0) {
+            bool ok = IERC20Minimal(lc.settlementToken).transfer(lc.importer, remaining);
+            if (!ok) revert TokenTransferFailed();
+        }
+
+        emit ExpiredEscrowReclaimed(escrowId, lc.importer, remaining);
+    }
+}

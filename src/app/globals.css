@@ -1,0 +1,161 @@
+@import "tailwindcss";
+
+:root {
+  --bg-twilight: #171214;
+  --text-ivory: #fbf6ee;
+  --text-sand: #dfd5c9;
+  --text-muted: #a6998c;
+  --terracotta: #ff7849;
+  --seafoam: #38e8c6;
+  --brass: #f6c465;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  max-width: 100vw;
+  overflow-x: hidden;
+  background-color: var(--bg-twilight);
+  color: var(--text-ivory);
+  font-family: var(--font-body), system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+h1,
+h2,
+h3,
+h4,
+.font-display {
+  font-family: var(--font-display), system-ui, sans-serif;
+  letter-spacing: -0.022em;
+}
+
+.font-mono-code {
+  font-family: var(--font-mono), ui-monospace, monospace;
+}
+
+/* Custom warm brass & mahogany scrollbars */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(246, 196, 101, 0.42) rgba(23, 18, 20, 0.9);
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: rgba(18, 14, 16, 0.92);
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(246, 196, 101, 0.42);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 120, 73, 0.65);
+}
+
+/* Rich Warm Smoked Mahogany & Lagoon Glass Cards */
+.trade-card {
+  background: linear-gradient(
+    160deg,
+    rgba(35, 25, 24, 0.84) 0%,
+    rgba(21, 29, 35, 0.84) 100%
+  );
+  border: 1px solid rgba(246, 196, 101, 0.18);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 22px 50px -24px rgba(0, 0, 0, 0.72);
+}
+
+.trade-card-hover {
+  transition: transform 220ms ease, border-color 220ms ease,
+    box-shadow 220ms ease;
+}
+
+.trade-card-hover:hover {
+  transform: translateY(-2px);
+  border-color: rgba(246, 196, 101, 0.46);
+  box-shadow: 0 26px 54px -20px rgba(255, 120, 73, 0.22);
+}
+
+.cockpit-panel {
+  background: linear-gradient(
+    145deg,
+    rgba(39, 23, 21, 0.90) 0%,
+    rgba(21, 32, 39, 0.92) 58%,
+    rgba(19, 41, 44, 0.90) 100%
+  );
+  border: 1px solid rgba(246, 196, 101, 0.28);
+  color: #fbf6ee;
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  box-shadow: 0 30px 64px -26px rgba(0, 0, 0, 0.78);
+}
+
+@keyframes chartReveal {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-reveal {
+  animation: chartReveal 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-reveal-1 {
+  animation: chartReveal 560ms cubic-bezier(0.22, 1, 0.36, 1) 80ms both;
+}
+
+.animate-reveal-2 {
+  animation: chartReveal 600ms cubic-bezier(0.22, 1, 0.36, 1) 160ms both;
+}
+
+@keyframes brassShimmer {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+.text-harbor-gradient {
+  background: linear-gradient(95deg, #f6c465 0%, #ff7849 46%, #38e8c6 100%);
+  background-size: 210% 210%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: brassShimmer 7s ease-in-out infinite;
+}
+
+@keyframes buoyPulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(1.22);
+  }
+}
+
+.animate-buoy {
+  animation: buoyPulse 2.4s ease-in-out infinite;
+}
